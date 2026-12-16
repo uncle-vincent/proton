@@ -49,6 +49,7 @@ public:
 
     bool supportsAccurateSeekTo() const noexcept override { return true; }
     bool supportsSubcolumns() const override { return true; }
+    bool supportsDynamicSubcolumns() const override;
     bool squashInsert() const noexcept override { return false; }
     NamesAndTypesList getVirtuals() const override;
     std::optional<UInt64> totalRows(const Settings &) const override;
