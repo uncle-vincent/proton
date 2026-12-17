@@ -3,6 +3,7 @@
 #include <memory>
 #include <Checkpoint/CheckpointRequest.h>
 #include <Columns/IColumn.h>
+#include <Core/NamesAndTypes.h>
 #include <IO/Kafka/Client.h>
 #include <IO/ReadBufferFromMemory.h>
 #include <Processors/Streaming/ISource.h>
@@ -25,6 +26,41 @@ namespace ExternalStream
 {
 
 class Kafka;
+
+/// Where each requested output column comes from after physical header construction.
+struct OutputColumnPlan
+{
+    enum class Kind
+    {
+        Physical,
+        Virtual,
+        Subcolumn,
+    };
+
+    Kind kind = Kind::Physical;
+    /// Physical header index for Physical/Subcolumn; header (virtual_columns) position for Virtual.
+    size_t index = 0;
+    /// Storage-aware requested column (storage name, subcolumn name, target type) for Subcolumn.
+    NameAndTypePair requested_column;
+};
+
+/// Plans the physical parse columns and output positions for non-virtual requested columns.
+/// Requested dynamic subcolumns (`data.co`) are mapped to their parent column (`data json`).
+void planPhysicalProjection(
+    const Block & header,
+    const Block & non_virtual_header,
+    const StorageSnapshotPtr & storage_snapshot,
+    const std::vector<bool> & skip_positions,
+    Block & physical_header,
+    std::vector<OutputColumnPlan> & output_column_plans);
+
+/// Assembles output columns in requested header order from parsed physical columns,
+/// generated virtual columns, and extracted dynamic subcolumns.
+Columns assembleOutputColumns(
+    const Block & physical_header,
+    const MutableColumns & physical_columns,
+    const MutableColumns & virtual_columns,
+    const std::vector<OutputColumnPlan> & output_column_plans);
 
 /// Processing unit status for parallel parsing
 enum class ParseUnitStatus
@@ -167,6 +203,7 @@ private:
 
     std::vector<std::function<Field(const rd_kafka_message_s *)>> virtual_col_value_functions;
     std::vector<DataTypePtr> virtual_col_types;
+    std::vector<OutputColumnPlan> output_column_plans;
 
     bool ignore_format_errors = false;
     std::shared_ptr<KafkaSchemaRegistryForAvro> avro_key_schema_registry;
