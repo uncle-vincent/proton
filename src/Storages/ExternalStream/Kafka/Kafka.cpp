@@ -31,6 +31,7 @@
 #include <boost/algorithm/string/split.hpp>
 #include <boost/algorithm/string/trim.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -231,6 +232,14 @@ void validateMessageHeadersColumnType(const DataTypePtr & type)
         throw Exception(ErrorCodes::ILLEGAL_COLUMN, "`_tp_message_headers` column must have type of map(string, string)");
 }
 
+/// Input formats that parse one JSON object per message using the JSONEachRow
+/// parser. Dynamic JSON subcolumns are projected from the parent JSON column for
+/// these formats only.
+bool isJsonObjectPerRowFormat(const String & format)
+{
+    return format == "JSONEachRow" || format == "JSONLines" || format == "NDJSON";
+}
+
 }
 
 namespace ExternalStream
@@ -327,6 +336,15 @@ void Kafka::startup()
 {
     StorageExternalStreamImpl::startup();
     LOG_INFO(logger, "Starting Kafka External Stream");
+}
+
+bool Kafka::supportsDynamicSubcolumns() const
+{
+    /// The CREATE guard consults this before startup() infers data_format, so fall
+    /// back to the explicit setting. An unset format is treated as supported because
+    /// inferDataFormat() picks JSONEachRow for any schema that contains a JSON column.
+    const String & format = data_format.empty() ? settings->data_format.value : data_format;
+    return format.empty() || isJsonObjectPerRowFormat(format);
 }
 
 void Kafka::shutdown(bool /*dropping*/)
@@ -521,6 +539,14 @@ void Kafka::validateColumns() const
                 ErrorCodes::INVALID_SETTING_VALUE,
                 "consume_schema_strategy='raw' requires exactly one String physical column to hold decoded JSON text");
     }
+
+    if (!supportsDynamicSubcolumns()
+        && std::any_of(columns.begin(), columns.end(), [](const auto & column) { return column.type->hasDynamicSubcolumns(); }))
+        throw Exception(
+            ErrorCodes::ILLEGAL_COLUMN,
+            "Kafka external stream with data_format='{}' does not support JSON dynamic subcolumns; "
+            "use JSONEachRow, JSONLines or NDJSON",
+            data_format.empty() ? settings->data_format.value : data_format);
 }
 
 void Kafka::validate(const ContextPtr & context) const

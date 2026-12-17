@@ -31,6 +31,9 @@ public:
     bool supportsAccurateSeekTo() const noexcept override { return true; }
     bool supportsStreamingQuery() const override { return true; }
     bool supportsSubcolumns() const override { return true; }
+    /// Dynamic JSON subcolumns need format-aware parent-to-subcolumn projection;
+    /// connectors opt in individually (see Kafka), so other types stay rejected.
+    bool supportsDynamicSubcolumns() const override { return false; }
     bool supportsParallelInsert() const override { return true; }
     bool squashInsert() const noexcept override { return false; }
     bool prefersLargeBlocks() const override { return false; }

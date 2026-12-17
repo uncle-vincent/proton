@@ -14,7 +14,9 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteBufferFromString.h>
 #include <IO/WriteHelpers.h>
+#include <Interpreters/getColumnFromBlock.h>
 #include <Processors/Executors/StreamingFormatExecutor.h>
+#include <Storages/ColumnsDescription.h>
 #include <Storages/ExternalStream/Kafka/Kafka.h>
 #include <base/ClockUtils.h>
 #include <base/scope_guard.h>
@@ -466,12 +468,147 @@ Field KafkaSource::decodeAvroKey(const rd_kafka_message_t * kmessage) const
     }
 }
 
+void planPhysicalProjection(
+    const Block & header,
+    const Block & non_virtual_header,
+    const StorageSnapshotPtr & storage_snapshot,
+    const std::vector<bool> & skip_positions,
+    Block & physical_header,
+    std::vector<OutputColumnPlan> & output_column_plans)
+{
+    output_column_plans.resize(header.columns());
+
+    /// Deduplicate parse columns by name so a shared parent JSON column is inserted only once.
+    auto insert_or_get_physical_column = [&physical_header](const ColumnWithTypeAndName & column) -> size_t
+    {
+        if (auto existing_pos = physical_header.tryGetPositionByName(column.name))
+            return *existing_pos;
+
+        size_t index = physical_header.columns();
+        physical_header.insert(column);
+        return index;
+    };
+
+    GetColumnsOptions columns_options(GetColumnsOptions::All);
+    columns_options.withSubcolumns();
+
+    auto find_parent_column = [&non_virtual_header](const String & name) -> const ColumnWithTypeAndName *
+    {
+        for (const auto & column : non_virtual_header)
+            if (column.name == name)
+                return &column;
+        return nullptr;
+    };
+
+    for (size_t pos = 0; pos < header.columns(); ++pos)
+    {
+        if (pos < skip_positions.size() && skip_positions[pos])
+            continue;
+
+        const auto & column = header.getByPosition(pos);
+        /// Only dynamic subcolumns are projected from a parsed parent column; resolve their storage-aware pair.
+        std::optional<NameAndTypePair> requested_subcolumn;
+        if (auto requested = storage_snapshot->tryGetColumn(columns_options, column.name);
+            requested && requested->isSubcolumn() && requested->getTypeInStorage()->hasDynamicSubcolumns())
+            requested_subcolumn = std::move(*requested);
+
+        if (std::ranges::any_of(
+                non_virtual_header, [&column](auto & non_virtual_column) { return non_virtual_column.name == column.name; }))
+        {
+            output_column_plans[pos].kind = OutputColumnPlan::Kind::Physical;
+            output_column_plans[pos].index = insert_or_get_physical_column(column);
+        }
+        else if (requested_subcolumn)
+        {
+            /// JSONEachRow matches top-level message keys against physical_header, so parse the parent JSON column
+            /// rather than the literal subcolumn name (for example `data` instead of `data.co`).
+            if (const auto * parent_column = find_parent_column(requested_subcolumn->getNameInStorage()))
+            {
+                output_column_plans[pos].kind = OutputColumnPlan::Kind::Subcolumn;
+                output_column_plans[pos].index = insert_or_get_physical_column(*parent_column);
+                output_column_plans[pos].requested_column = *requested_subcolumn;
+            }
+            else
+            {
+                output_column_plans[pos].kind = OutputColumnPlan::Kind::Physical;
+                output_column_plans[pos].index = insert_or_get_physical_column(column);
+            }
+        }
+        else
+        {
+            output_column_plans[pos].kind = OutputColumnPlan::Kind::Physical;
+            output_column_plans[pos].index = insert_or_get_physical_column(column);
+        }
+    }
+}
+
+Columns assembleOutputColumns(
+    const Block & physical_header,
+    const MutableColumns & physical_columns,
+    const MutableColumns & virtual_columns,
+    const std::vector<OutputColumnPlan> & output_column_plans)
+{
+    const size_t read_rows = physical_columns.empty() ? 0 : physical_columns[0]->size();
+
+    /// A single parsed parent column can be referenced by both Physical and Subcolumn plans
+    /// (for example `data` and `data.co` in either order), so share the parsed columns via a
+    /// read-only block instead of moving them before all output columns are resolved.
+    chassert(physical_columns.size() == physical_header.columns());
+    Block parsed_block;
+    for (size_t i = 0; i < physical_header.columns(); ++i)
+    {
+        const ColumnPtr shared_column = static_cast<const IColumn &>(*physical_columns[i]).getPtr();
+        parsed_block.insert({shared_column, physical_header.getByPosition(i).type, physical_header.getByPosition(i).name});
+    }
+
+    Columns output_columns;
+    output_columns.reserve(output_column_plans.size());
+
+    for (size_t i = 0; i < output_column_plans.size(); ++i)
+    {
+        const auto & plan = output_column_plans[i];
+        switch (plan.kind)
+        {
+            case OutputColumnPlan::Kind::Virtual:
+            {
+                chassert(i < virtual_columns.size() && virtual_columns[i]);
+                output_columns.emplace_back(static_cast<const IColumn &>(*virtual_columns[i]).getPtr());
+                break;
+            }
+            case OutputColumnPlan::Kind::Physical:
+            {
+                chassert(plan.index < parsed_block.columns());
+                output_columns.emplace_back(parsed_block.getByPosition(plan.index).column);
+                break;
+            }
+            case OutputColumnPlan::Kind::Subcolumn:
+            {
+                ColumnPtr extracted = tryGetColumnFromBlock(parsed_block, plan.requested_column);
+                if (!extracted || extracted->size() != read_rows)
+                {
+                    /// Missing path or unexpected extraction shape -> type default (NULL for dynamic).
+                    auto default_column = plan.requested_column.type->createColumn();
+                    default_column->insertManyDefaults(read_rows);
+                    extracted = std::move(default_column);
+                }
+                output_columns.emplace_back(std::move(extracted));
+                break;
+            }
+        }
+    }
+
+    return output_columns;
+}
+
 void KafkaSource::getPhysicalHeader()
 {
     auto non_virtual_header = storage_snapshot->metadata->getSampleBlockNonMaterialized();
 
     for (size_t pos = 0; const auto & column : header)
     {
+        const bool is_stream_column = std::ranges::any_of(
+            non_virtual_header, [&column](auto & non_virtual_column) { return non_virtual_column.name == column.name; });
+
         /// The _tp_message_key column always maps to the Kafka message key.
         if (column.name == ProtonConsts::RESERVED_MESSAGE_KEY)
         {
@@ -750,14 +887,9 @@ void KafkaSource::getPhysicalHeader()
             };
             virtual_col_types[pos] = column.type;
         }
-        /// If a virtual column is explicitly defined as a physical column in the stream definition, we should honor it,
-        /// just as the virtual columns document says, and users are not recommended to do this (and they still can).
-        else if (std::ranges::any_of(
-                     non_virtual_header, [&column](auto & non_virtual_column) { return non_virtual_column.name == column.name; }))
-        {
-            physical_header.insert(column);
-        }
-        else if (column.name == ProtonConsts::RESERVED_APPEND_TIME)
+        /// Stream-defined columns are planned as physical by planPhysicalProjection();
+        /// reserved virtual columns are only handled here when they are not stream columns.
+        else if (!is_stream_column && column.name == ProtonConsts::RESERVED_APPEND_TIME)
         {
             virtual_col_value_functions[pos] = [](const rd_kafka_message_t * kmessage) {
                 rd_kafka_timestamp_type_t ts_type;
@@ -770,27 +902,38 @@ void KafkaSource::getPhysicalHeader()
             /// We are assuming all virtual timestamp columns have the same data type
             virtual_col_types[pos] = column.type;
         }
-        else if (column.name == ProtonConsts::RESERVED_PROCESS_TIME)
+        else if (!is_stream_column && column.name == ProtonConsts::RESERVED_PROCESS_TIME)
         {
             virtual_col_value_functions[pos] = [](const rd_kafka_message_t *) { return Decimal64(UTCMilliseconds::now()); };
             virtual_col_types[pos] = column.type;
         }
-        else if (column.name == ProtonConsts::RESERVED_SHARD)
+        else if (!is_stream_column && column.name == ProtonConsts::RESERVED_SHARD)
         {
             virtual_col_value_functions[pos] = [](const rd_kafka_message_t * kmessage) -> Int64 { return kmessage->partition; };
             virtual_col_types[pos] = column.type;
         }
-        else if (column.name == ProtonConsts::RESERVED_EVENT_SEQUENCE_ID)
+        else if (!is_stream_column && column.name == ProtonConsts::RESERVED_EVENT_SEQUENCE_ID)
         {
             virtual_col_value_functions[pos] = [](const rd_kafka_message_t * kmessage) -> Int64 { return kmessage->offset; };
             virtual_col_types[pos] = column.type;
         }
-        else
-        {
-            physical_header.insert(column);
-        }
 
         ++pos;
+    }
+
+    std::vector<bool> virtual_positions(header.columns(), false);
+    for (size_t i = 0; i < virtual_col_types.size(); ++i)
+        virtual_positions[i] = virtual_col_types[i] != nullptr;
+
+    planPhysicalProjection(header, non_virtual_header, storage_snapshot, virtual_positions, physical_header, output_column_plans);
+
+    for (size_t i = 0; i < virtual_positions.size(); ++i)
+    {
+        if (virtual_positions[i])
+        {
+            output_column_plans[i].kind = OutputColumnPlan::Kind::Virtual;
+            output_column_plans[i].index = i;
+        }
     }
 
     request_virtual_columns = std::ranges::any_of(virtual_col_types, [](auto type_ptr) { return type_ptr != nullptr; });
@@ -1188,7 +1331,7 @@ void KafkaSource::parserThreadFunction(ThreadGroupPtr thread_group, size_t unit_
                 }
                 else
                 {
-                    unit.chunk = Chunk{unit.format_batch_executor->getResultColumns(), new_rows};
+                    unit.chunk = generateOutputChunk(unit.format_batch_executor->getResultColumns(), MutableColumns{});
                     unit.status = ParseUnitStatus::ReadyToOutput;
                 }
             }
@@ -1279,22 +1422,11 @@ void KafkaSource::appendVirtualColumnsRow(MutableColumns & virtual_columns, cons
 Chunk KafkaSource::generateOutputChunk(MutableColumns physical_columns, MutableColumns virtual_columns)
 {
     const size_t read_rows = physical_columns.empty() ? 0 : physical_columns[0]->size();
-    if (read_rows > 0)
-    {
-        if (!request_virtual_columns)
-            return Chunk{std::move(physical_columns), read_rows};
+    if (read_rows == 0)
+        return header_chunk.clone();
 
-        /// Combine physical and virtual columns
-        for (size_t i = 0, j = 0; i < virtual_col_value_functions.size(); ++i)
-        {
-            if (!virtual_col_value_functions[i])
-                virtual_columns[i] = std::move(physical_columns[j++]);
-        }
-        return Chunk{std::move(virtual_columns), read_rows};
-    }
-
-    /// Create empty chunk as heartbeat
-    return header_chunk.clone();
+    Columns output_columns = assembleOutputColumns(physical_header, physical_columns, virtual_columns, output_column_plans);
+    return Chunk{std::move(output_columns), read_rows};
 }
 
 Chunk KafkaSource::outputParseUnit(ParseUnit & unit)
@@ -1346,7 +1478,7 @@ try
     auto new_rows = parseMessagesInBatch(unit.format_batch_executor, message_refs, unit.batch_buffer);
     if (!request_virtual_columns)
     {
-        unit.chunk = Chunk{unit.format_batch_executor->getResultColumns(), new_rows};
+        unit.chunk = generateOutputChunk(unit.format_batch_executor->getResultColumns(), MutableColumns{});
         return true;
     }
 

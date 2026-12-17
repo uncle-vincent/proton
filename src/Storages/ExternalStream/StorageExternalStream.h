@@ -39,6 +39,7 @@ public:
     void startup() override { external_stream->startup(); }
 
     bool supportsSubcolumns() const override { return external_stream->supportsSubcolumns(); }
+    bool supportsDynamicSubcolumns() const override { return external_stream->supportsDynamicSubcolumns(); }
     bool supportsStreamingQuery() const override { return external_stream->supportsStreamingQuery(); }
     bool supportsAccurateSeekTo() const noexcept override { return external_stream->supportsAccurateSeekTo(); }
     bool supportsParallelInsert() const override { return external_stream->supportsParallelInsert(); }

@@ -1,0 +1,151 @@
+tags:
+  - json
+  - subcolumn
+
+description: |
+  Test JSON subcolumn projection on a Kafka external stream.
+  Verify `data.co` alone, `data` + `data.co` in both column orders, and multiple subcolumns,
+  including batch and parallel parsing settings.
+
+cluster:
+  - p1k1
+  - p3k1
+
+steps:
+  - type: kafka
+    name: delete
+    topic: test_json_subcolumn_52
+
+  - type: wait
+    time: 1
+
+  - type: kafka
+    name: create
+    topic: test_json_subcolumn_52
+    settings:
+      partitions: 1
+      replication: 1
+
+  - type: wait
+    time: 1
+
+  - type: query
+    sql: drop stream if exists ext_json_subcolumn_52
+
+  - type: wait
+    time: 1
+
+  - type: query
+    sql: |
+      CREATE EXTERNAL STREAM ext_json_subcolumn_52 (
+        data json,
+        device_id string,
+        ts float
+      )
+      SETTINGS type = 'kafka',
+      brokers = 'k1:9092',
+      topic = 'test_json_subcolumn_52',
+      data_format = 'JSONEachRow';
+
+  - type: wait
+    time: 2
+
+  - type: stream
+    name: json-subcolumn-52-co
+    query: |
+      select cast(data.co, 'float64') as data_co, ts
+      from ext_json_subcolumn_52
+      settings seek_to='earliest', parse_messages_in_batch=0, parallel_parsing=0;
+    schema:
+      - name: data_co
+        type: float64
+      - name: ts
+        type: float32
+
+  - type: stream
+    name: json-subcolumn-52-both-1
+    query: |
+      select cast(data.co, 'float64') as data_co, isNotNull(data) as has_data, ts
+      from ext_json_subcolumn_52
+      settings seek_to='earliest', parse_messages_in_batch=1, parallel_parsing=0;
+    schema:
+      - name: data_co
+        type: float64
+      - name: has_data
+        type: bool
+      - name: ts
+        type: float32
+
+  - type: stream
+    name: json-subcolumn-52-both-2
+    query: |
+      select isNotNull(data) as has_data, cast(data.co, 'float64') as data_co, ts
+      from ext_json_subcolumn_52
+      settings seek_to='earliest', parse_messages_in_batch=1, parallel_parsing=1, parallel_parsing_threads=2;
+    schema:
+      - name: has_data
+        type: bool
+      - name: data_co
+        type: float64
+      - name: ts
+        type: float32
+
+  - type: stream
+    name: json-subcolumn-52-multi
+    query: |
+      select cast(data.co, 'float64') as data_co, cast(data.humidiy, 'float64') as humidiy, ts
+      from ext_json_subcolumn_52
+      settings seek_to='earliest';
+    schema:
+      - name: data_co
+        type: float64
+      - name: humidiy
+        type: float64
+      - name: ts
+        type: float32
+
+  - type: wait
+    time: 1
+
+  - type: kafka
+    name: produce
+    topic: test_json_subcolumn_52
+    format: JSONEachRow
+    messages:
+      - data:
+          co: 0.006104480269226063
+          humidiy: 55.099998474121094
+        device_id: d1
+        ts: 1.5
+      - data:
+          co: 0.006104480269226063
+          humidiy: 55.099998474121094
+        device_id: d2
+        ts: 2.5
+
+  - type: wait
+    time: 3
+
+  - type: check
+    target_name: json-subcolumn-52-co
+    expected_result:
+      - [0.006104480269226063, 1.5]
+      - [0.006104480269226063, 2.5]
+
+  - type: check
+    target_name: json-subcolumn-52-both-1
+    expected_result:
+      - [0.006104480269226063, true, 1.5]
+      - [0.006104480269226063, true, 2.5]
+
+  - type: check
+    target_name: json-subcolumn-52-both-2
+    expected_result:
+      - [true, 0.006104480269226063, 1.5]
+      - [true, 0.006104480269226063, 2.5]
+
+  - type: check
+    target_name: json-subcolumn-52-multi
+    expected_result:
+      - [0.006104480269226063, 55.099998474121094, 1.5]
+      - [0.006104480269226063, 55.099998474121094, 2.5]
